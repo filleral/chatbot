@@ -57,7 +57,40 @@ public class SocialPublisher
         !string.IsNullOrWhiteSpace(_token) &&
         (!string.IsNullOrWhiteSpace(_fbPage) || !string.IsNullOrWhiteSpace(_igUser));
 
+    // Webhook de WordPress y revisión periódica pueden llegar a la vez: uno solo publica.
+    private static readonly SemaphoreSlim Candado = new(1, 1);
+
     public async Task<SocialPost> PublicarAsync(long postId, bool forzar = false)
+    {
+        await Candado.WaitAsync();
+        try { return await PublicarSinCandadoAsync(postId, forzar); }
+        finally { Candado.Release(); }
+    }
+
+    /// <summary>Ids de inmuebles publicados en WordPress dentro de la ventana indicada.</summary>
+    public async Task<IReadOnlyList<long>> BuscarRecientesAsync(TimeSpan ventana)
+    {
+        using var resp = await _http.GetAsync(
+            $"{_wpBase}/wp-json/wp/v2/{_postType}?per_page=20&orderby=date&order=desc&_fields=id,date_gmt,status");
+        resp.EnsureSuccessStatusCode();
+
+        using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+        var desde = DateTime.UtcNow - ventana;
+        var ids = new List<long>();
+        foreach (var p in doc.RootElement.EnumerateArray())
+        {
+            if (!p.TryGetProperty("id", out var idEl) || !idEl.TryGetInt64(out var id)) continue;
+            if (p.TryGetProperty("status", out var st) && st.GetString() != "publish") continue;
+            if (!p.TryGetProperty("date_gmt", out var dg) ||
+                !DateTime.TryParse(dg.GetString(), System.Globalization.CultureInfo.InvariantCulture,
+                    System.Globalization.DateTimeStyles.AssumeUniversal | System.Globalization.DateTimeStyles.AdjustToUniversal,
+                    out var fecha)) continue;
+            if (fecha >= desde) ids.Add(id);
+        }
+        return ids;
+    }
+
+    private async Task<SocialPost> PublicarSinCandadoAsync(long postId, bool forzar)
     {
         var previo = await _repo.ObtenerAsync(postId);
         if (!forzar && previo is { Estado: "publicado" })

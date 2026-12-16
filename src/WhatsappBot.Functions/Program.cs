@@ -30,6 +30,7 @@ builder.Services.AddScoped<FlowEngine>();
 // ---- WordPress -> Facebook / Instagram ----
 builder.Services.AddScoped<ISocialPostRepository, PostgresSocialPostRepository>();
 builder.Services.AddHttpClient<SocialPublisher>();
+builder.Services.AddHostedService<SocialAutoPublisher>(); // seguro: publica lo que el aviso de WP no trajo
 
 // Render (y cualquier proxy TLS) manda el esquema real en X-Forwarded-Proto.
 builder.Services.Configure<ForwardedHeadersOptions>(o =>
@@ -218,7 +219,7 @@ app.MapPost("/webhook", async (HttpRequest req, ILoggerFactory lf) =>
 
 // POST /wordpress/nuevo-inmueble -> WordPress avisa que se publicó un inmueble; se publica en FB/IG.
 app.MapPost("/wordpress/nuevo-inmueble", async (HttpRequest req, IConfiguration config,
-    SocialPublisher publisher, ILoggerFactory lf) =>
+    ILoggerFactory lf) =>
 {
     var log = lf.CreateLogger("WordPress");
 
@@ -255,16 +256,25 @@ app.MapPost("/wordpress/nuevo-inmueble", async (HttpRequest req, IConfiguration 
     if (postId <= 0)
         return Results.BadRequest(new { error = "Falta el id del post (post_id)." });
 
-    try
+    // Publicar en FB/IG tarda (subir fotos, esperar a Instagram): se hace en segundo plano y se
+    // responde ya, para que WordPress no corte la conexión por tiempo y se pierda el aviso.
+    var scopes = req.HttpContext.RequestServices.GetRequiredService<IServiceScopeFactory>();
+    _ = Task.Run(async () =>
     {
-        var r = await publisher.PublicarAsync(postId);
-        return Results.Ok(new { r.PostId, r.Estado, r.FbUrl, r.IgUrl, r.Imagenes, r.Error });
-    }
-    catch (Exception ex)
-    {
-        log.LogError(ex, "Error publicando el inmueble {PostId} en redes", postId);
-        return Results.Ok(new { postId, estado = "error", error = ex.Message });
-    }
+        try
+        {
+            await using var scope = scopes.CreateAsyncScope();
+            var pub = scope.ServiceProvider.GetRequiredService<SocialPublisher>();
+            var r = await pub.PublicarAsync(postId);
+            log.LogInformation("Inmueble {PostId} (aviso de WordPress): {Estado} {Error}", postId, r.Estado, r.Error);
+        }
+        catch (Exception ex)
+        {
+            log.LogError(ex, "Error publicando el inmueble {PostId} en redes", postId);
+        }
+    });
+
+    return Results.Accepted(value: new { postId, estado = "en_proceso" });
 });
 
 app.Run();
